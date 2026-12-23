@@ -40,3 +40,8 @@ desktop.ini
 .idea/
 .vscode/
 *.swp
+
+# 明确纳入维护的回归测试；其余临时测试继续忽略。
+!/tests/
+/tests/*
+!/tests/test_keyword_rules.py

@@ -55,18 +55,17 @@ from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder
 from .admin_util import collect_admins, plain_id  # 管理员判定统一模块（来源：cateye_common）
 from .filter_core import (
     ALL_CATEGORIES,
+    KEYWORD_MODES,
     TZ,
     build_schedule,
     build_archive_payload,
-    classify_message,
     extract_ids,
-    extract_plain_text,
     in_filter_window,
+    interception_reason,
+    invalid_keyword_regexes,
     is_targeted,
-    match_keywords,
     normalize_keywords,
     sanitize_archive_filename,
-    should_intercept,
 )
 
 # ==================== 常量 ====================
@@ -80,7 +79,7 @@ from .filter_core import (
 # 1.0.6：黑名单混填 all+具体用户改并集语义；归档内容哈希去重、同名不覆盖；跨天时段
 #        以开始时间归属当日；/过滤状态 限管理员（plugin.admins）；Hook 显式 timeout_ms
 #        并缓存时段解析；manifest plugin_type 改 extension。
-SUPPORTED_CONFIG_VERSION = "1.0.6"
+SUPPORTED_CONFIG_VERSION = "1.0.7"
 
 # 默认过滤时间：全天（periods 空） + 每天（weekdays 空）
 DEFAULT_FILTER_PERIODS: List[str] = []
@@ -304,11 +303,35 @@ class TypeSwitchSectionConfig(PluginConfigBase):
             "留空 = 不按关键词屏蔽"
         ),
         json_schema_extra={
-            "label": "关键词屏蔽列表",
-            "hint": "命中即拦截的纯文本关键词，每行一个",
+            "label": "关键词包含匹配",
+            "hint": "消息包含任一关键词时拦截，每行一个",
             "i18n": _schema_i18n(
-                label_en="Keyword blocklist",
-                hint_en="Plain-text keywords, one per line; a hit blocks the message.",
+                label_en="Contains match",
+                hint_en="Block if the message contains a keyword, one per line.",
+            ),
+        },
+    )
+    keyword_exact_blacklist: list[str] = Field(
+        default_factory=list,
+        description="忽略消息和规则首尾空白后，整条文本与任一关键词相同即拦截。沿用关键词总开关、黑名单和时间窗口。",
+        json_schema_extra={
+            "label": "关键词完整匹配",
+            "hint": "整条文本一致才拦截，适合无参数命令",
+            "i18n": _schema_i18n(
+                label_en="Exact match",
+                hint_en="Block only the complete text, ignoring leading and trailing whitespace.",
+            ),
+        },
+    )
+    keyword_regex_blacklist: list[str] = Field(
+        default_factory=list,
+        description="任一正则在消息文本中匹配成功即拦截。用 ^ 和 $ 约束命令边界。无效或超时规则不命中。",
+        json_schema_extra={
+            "label": "关键词正则匹配",
+            "hint": "每行一条表达式，例：^/签到(?:\\s+.+)?$",
+            "i18n": _schema_i18n(
+                label_en="Regex match",
+                hint_en="One pattern per line. Use anchors for command boundaries.",
             ),
         },
     )
@@ -436,7 +459,7 @@ class CateyeCustomFilterPlugin(MaiBotPlugin):
             "filter_weekdays": list(self.config.schedule.filter_weekdays or []),
             "types": types,
             "allow_keyword": bool(self.config.types.allow_keyword),
-            "keyword_blacklist": list(self.config.types.keyword_blacklist or []),
+            **{key: list(getattr(self.config.types, key)) for key, _ in KEYWORD_MODES},
         }
 
     def _get_archive_dir(self) -> str:
@@ -622,13 +645,12 @@ class CateyeCustomFilterPlugin(MaiBotPlugin):
             lines.append(f"  {label}：{state}")
         keyword_on = "开（生效）" if cfg.get("allow_keyword") else "关（不生效）"
         lines.append(f"  关键词屏蔽：{keyword_on}")
-        keywords = normalize_keywords(cfg.get("keyword_blacklist"))
-        if keywords:
-            lines.append(
-                f"关键词列表（仅纯文本，独立于类型开关）：{'、'.join(keywords)}"
-            )
-        else:
-            lines.append("关键词列表（仅纯文本）：（空，不按关键词屏蔽）")
+        for key, label in KEYWORD_MODES:
+            keywords = normalize_keywords(cfg.get(key))
+            lines.append(f"  {label}匹配（仅纯文本）：{'、'.join(keywords) if keywords else '（空）'}")
+        invalid = invalid_keyword_regexes(cfg.get("keyword_regex_blacklist"))
+        if invalid:
+            lines.append(f"  已跳过无效正则：{'、'.join(invalid)}")
         return lines
 
     # ==================== Hook：消息过滤 ====================
@@ -659,29 +681,10 @@ class CateyeCustomFilterPlugin(MaiBotPlugin):
             filter_config = self._build_filter_config()
             # 时间窗口使用预解析缓存（配置更新自动失效），避免逐条消息重复解析时段
             periods, weekdays = self._get_cached_schedule()
-            if should_intercept(message, filter_config, schedule=(periods, weekdays)):
+            reason = interception_reason(message, filter_config, schedule=(periods, weekdays))
+            if reason is not None:
                 group_id, user_id = _extract_ids(message)
-                cats = classify_message(message)
-                keywords = (
-                    normalize_keywords(filter_config.get("keyword_blacklist"))
-                    if filter_config.get("allow_keyword")
-                    else []
-                )
-                hit_keyword = match_keywords(extract_plain_text(message), keywords)
-                if hit_keyword:
-                    self.ctx.logger.info(
-                        "已拦截消息（群=%s 用户=%s 关键词=%s）",
-                        group_id or "-",
-                        user_id or "-",
-                        hit_keyword,
-                    )
-                else:
-                    self.ctx.logger.info(
-                        "已拦截消息（群=%s 用户=%s 类型=%s）",
-                        group_id or "-",
-                        user_id or "-",
-                        ",".join(sorted(cats)) or "-",
-                    )
+                self.ctx.logger.info("已拦截消息（群=%s 用户=%s %s）", group_id or "-", user_id or "-", reason)
                 return {"action": "abort"}
         except Exception as e:
             self.ctx.logger.warning("消息过滤判定异常（放行本条）：%s", e)
@@ -724,6 +727,9 @@ class CateyeCustomFilterPlugin(MaiBotPlugin):
             return
         self._check_config_version()
         self._validate_schedule_config()
+        invalid = invalid_keyword_regexes(self.config.types.keyword_regex_blacklist)
+        if invalid:
+            self.ctx.logger.warning("已跳过无效关键词正则：%s", "、".join(invalid))
         # 时段解析缓存随配置更新失效（下次使用时按新配置重建）
         self._schedule_cache = None
         # 归档开关：开启（true）并保存修改 → 归档当前配置（只归档，不自动重置）；

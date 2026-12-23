@@ -30,9 +30,13 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, time as dtime, timedelta, timezone
+from functools import lru_cache
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+
+import regex
 
 # 北京时间
 TZ = timezone(timedelta(hours=8))
@@ -244,15 +248,20 @@ def is_targeted(
 # -------------------- 消息分类 --------------------
 
 
-def _segment_text(data: Any) -> str:
+def _segment_text(data: Any, *, keep_whitespace: bool = False) -> str:
     """文本段内容：data 可能为字符串或 dict（取 text/content 字段）。"""
     if isinstance(data, str):
-        return data.strip()
+        return data if keep_whitespace else data.strip()
     if isinstance(data, Mapping):
+        whitespace = ""
         for key in ("text", "content"):
             val = data.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+            if isinstance(val, str):
+                if val.strip():
+                    return val if keep_whitespace else val.strip()
+                if keep_whitespace:
+                    whitespace = whitespace or val
+        return whitespace
     return ""
 
 
@@ -324,15 +333,21 @@ def is_category_allowed(category: str, type_config: Mapping[str, Any]) -> bool:
 
 # 出现这些段即视为「非纯文本消息」，关键词规则不生效
 _NON_TEXT_SEGMENTS = frozenset({CAT_IMAGE, CAT_EMOJI, CAT_FORWARD})
+KEYWORD_MODES = (
+    ("keyword_blacklist", "包含"),
+    ("keyword_exact_blacklist", "完整"),
+    ("keyword_regex_blacklist", "正则"),
+)
 
 
-def extract_plain_text(message: Mapping[str, Any]) -> str:
+def extract_plain_text(message: Mapping[str, Any], *, concatenate: bool = False) -> str:
     """提取**纯文本消息**的文本内容；非纯文本消息返回空字符串。
 
     - 只匹配纯文本消息：消息含 ``image`` / ``emoji`` / ``forward`` 段（或顶层
       ``is_picture`` / ``is_emoji`` 标志）时返回空字符串 —— 合并转发与表情包不匹配；
     - 通知（戳一戳 / 撤回 / 禁言等，``is_notify=true``）不参与关键词匹配；
-    - 多个文本段按出现顺序拼接（段间以换行分隔），便于按整条消息文本匹配关键词。
+    - 只读取原始文本段，前置 @ 与引用消息正文不会进入匹配。
+    - 完整和正则模式保留文本段原有分隔。包含模式沿用旧版的换行拼接。
     """
     if not isinstance(message, Mapping):
         return ""
@@ -351,10 +366,10 @@ def extract_plain_text(message: Mapping[str, Any]) -> str:
         if seg_type in _NON_TEXT_SEGMENTS:
             return ""
         if seg_type == "text":
-            text = _segment_text(seg.get("data"))
+            text = _segment_text(seg.get("data"), keep_whitespace=concatenate)
             if text:
                 parts.append(text)
-    return "\n".join(parts)
+    return ("" if concatenate else "\n").join(parts).strip()
 
 
 def normalize_keywords(entries: Any) -> List[str]:
@@ -384,13 +399,57 @@ def match_keywords(text: str, keywords: Sequence[str]) -> Optional[str]:
     return None
 
 
-def should_intercept(
+@lru_cache(maxsize=256)
+def _compile_keyword_regex(pattern: str) -> Optional[regex.Pattern]:
+    try:
+        return regex.compile(pattern, regex.VERSION0)
+    except (regex.error, RecursionError):
+        return None
+
+
+def invalid_keyword_regexes(entries: Any) -> List[str]:
+    return [entry for entry in normalize_keywords(entries) if _compile_keyword_regex(entry) is None]
+
+
+def _match_keyword_rule(message: Mapping[str, Any], config: Mapping[str, Any]) -> Optional[str]:
+    contains = normalize_keywords(config.get("keyword_blacklist"))
+    if contains and (hit := match_keywords(extract_plain_text(message), contains)):
+        return f"关键词包含={hit}"
+
+    exact = normalize_keywords(config.get("keyword_exact_blacklist"))
+    patterns = normalize_keywords(config.get("keyword_regex_blacklist"))
+    if not (exact or patterns):
+        return None
+    text = extract_plain_text(message, concatenate=True)
+    if not text:
+        return None
+    if text in exact:
+        return f"关键词完整={text}"
+
+    # Bound both an individual match and the total time spent on regular expressions.
+    deadline = time.monotonic() + 0.05
+    for entry in patterns:
+        pattern = _compile_keyword_regex(entry)
+        if pattern is None:
+            continue
+        budget = min(0.01, deadline - time.monotonic())
+        if budget <= 0:
+            break
+        try:
+            if pattern.search(text, timeout=budget) is not None:
+                return f"关键词正则={entry}"
+        except TimeoutError:
+            continue
+    return None
+
+
+def interception_reason(
     message: Mapping[str, Any],
     filter_config: Mapping[str, Any],
     *,
     schedule: Optional[Tuple[Sequence[Period], Set[int]]] = None,
-) -> bool:
-    """核心决策：该消息是否应被拦截（不入库、不入站）。
+) -> Optional[str]:
+    """返回拦截依据，无匹配则返回 None。
 
     filter_config 结构（与插件配置模型对应）::
 
@@ -402,7 +461,9 @@ def should_intercept(
             "types": {"allow_poke": bool, "allow_emoji": bool,
                       "allow_forward": bool, "allow_image": bool, "allow_text": bool},
             "allow_keyword": bool,       # 关键词屏蔽总开关（默认 True）
-            "keyword_blacklist": [...],  # 关键词屏蔽（仅纯文本消息）
+            "keyword_blacklist": [...],        # 包含匹配
+            "keyword_exact_blacklist": [...],  # 完整匹配
+            "keyword_regex_blacklist": [...],  # 正则匹配
         }
 
     schedule：可选的预解析时间窗口 ``(periods, weekdays)``（调用方缓存
@@ -420,7 +481,7 @@ def should_intercept(
        全部包含类型均「开启」（放行）→ 放行。
     """
     if not isinstance(message, Mapping) or not isinstance(filter_config, Mapping):
-        return False
+        return None
     group_id, user_id = extract_ids(message)
     if not is_targeted(
         group_id,
@@ -428,7 +489,7 @@ def should_intercept(
         filter_config.get("group_blacklist") or (),
         filter_config.get("user_blacklist") or (),
     ):
-        return False
+        return None
     if schedule is None:
         periods, weekdays, _ = build_schedule(
             filter_config.get("filter_periods") or (),
@@ -437,25 +498,28 @@ def should_intercept(
     else:
         periods, weekdays = schedule
     if not in_filter_window(periods, weekdays):
-        return False
+        return None
     # 关键词屏蔽：只匹配纯文本消息（图片/表情包/合并转发不匹配），独立于类型开关
     # （仅受同节的 allow_keyword 总开关控制，不受 allow_text 等类型开关影响）
-    keywords = (
-        normalize_keywords(filter_config.get("keyword_blacklist"))
-        if bool(filter_config.get("allow_keyword", True))
-        else []
-    )
-    if keywords and match_keywords(extract_plain_text(message), keywords):
-        return True
+    if bool(filter_config.get("allow_keyword", True)):
+        reason = _match_keyword_rule(message, filter_config)
+        if reason is not None:
+            return reason
     cats = classify_message(message)
-    if not cats:
-        return False
     type_config = filter_config.get("types") or {}
-    # 任一包含的类型为关闭（拦截）→ 整体拦截
-    for cat in cats:
-        if not is_category_allowed(cat, type_config):
-            return True
-    return False
+    if any(not is_category_allowed(cat, type_config) for cat in cats):
+        return f"类型={','.join(sorted(cats))}"
+    return None
+
+
+def should_intercept(
+    message: Mapping[str, Any],
+    filter_config: Mapping[str, Any],
+    *,
+    schedule: Optional[Tuple[Sequence[Period], Set[int]]] = None,
+) -> bool:
+    """该消息是否应被拦截。"""
+    return interception_reason(message, filter_config, schedule=schedule) is not None
 
 
 # -------------------- 归档 --------------------
@@ -513,4 +577,6 @@ def build_archive_payload(
         # 关键词屏蔽总开关（不在 types.allow_* 里：它不是消息类型开关）
         "allow_keyword": bool(filter_config.get("allow_keyword", True)),
         "keywords": normalize_keywords(filter_config.get("keyword_blacklist")),
+        "exact_keywords": normalize_keywords(filter_config.get("keyword_exact_blacklist")),
+        "regex_keywords": normalize_keywords(filter_config.get("keyword_regex_blacklist")),
     }
