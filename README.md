@@ -43,7 +43,7 @@
 2. 重启 MaiBot，或在 WebUI 插件中心安装。
 3. 插件为标准 SDK 插件（`maibot-plugin-sdk`，由 MaiBot Runner 内置提供），清单已声明 Python 依赖 regex>=2023.12.25（正则匹配及超时保护），由宿主安装依赖；手动部署时须在 Runner 使用的 Python 环境安装。
 
-> 兼容：`host_application` `1.0.0 ~ 1.99.99`（覆盖 MaiBot 1.2.x ~ 1.3.0），`sdk` `2.8.0 ~ 2.99.99`（Manifest v2）。
+> 兼容：`host_application` `1.0.0 ~ 1.4.9`（清单声明上限 1.4.9），`sdk` `2.8.0 ~ 2.99.99`（Manifest v2）。
 
 ## 配置
 
@@ -53,7 +53,7 @@
 [plugin]
 enabled = true                 # 是否启用插件（关闭后不拦截任何消息）
 admins = []                    # 管理员列表：仅这些用户可执行 /过滤状态（一行一个用户 ID，也可填 "qq:123456"；留空 = 仅本地操作员/控制台可用）
-config_version = "1.0.7"       # 配置版本（与插件版本同步，UI 中隐藏）
+config_version = "1.0.7"       # 配置版本（配置结构版本，UI 中隐藏；本次元数据修复不变）
 archive_file_name = ""         # 保存的 json 文件名称（仅支持英文，如 my_rule；可省略 .json。留空 = 时间戳命名）
 archive_enabled = false        # 归档开关：开启（true）并保存修改后，自动把当前过滤配置转成 json（只归档，不自动重置；内容未变化自动跳过，同名文件追加序号后缀不覆盖）
 
@@ -83,7 +83,7 @@ keyword_blacklist = []         # 关键词屏蔽列表（仅纯文本消息，�
 |--------|------|
 | `plugin.enabled` | 是否启用插件（默认开）。关闭后不拦截任何消息 |
 | `plugin.admins` | 管理员列表（用户 ID 或 `平台:用户ID`，一行一个）。仅这些用户（或本地操作员/控制台）可执行 `/过滤状态`；留空 = 仅本地操作员可用 |
-| `plugin.config_version` | 配置版本（与插件版本同步，UI 中隐藏） |
+| `plugin.config_version` | 配置版本（配置结构版本，UI 中隐藏；本次元数据修复不变） |
 | `plugin.archive_file_name` | 归档 JSON 文件名称，**仅支持英文**（如 `my_rule`，可省略 `.json`；默认空） |
 | `plugin.archive_enabled` | 归档开关（默认关）。**开启（设为 true）并保存修改后**：自动把当前过滤配置转成 JSON 放进插件数据文件夹（只归档，不自动重置；内容未变化自动跳过；同名文件追加序号后缀如 `my_rule_2.json`，不覆盖；恢复默认请在 WebUI 手动清空） |
 | `blacklist.group_blacklist` | 群黑名单（群号）。留空 = 不按群过滤 |
@@ -182,6 +182,7 @@ keyword_blacklist = []         # 关键词屏蔽列表（仅纯文本消息，�
 
 | 版本 | 变更 |
 |------|------|
+| 1.0.8 | 修复市场版本范围校验；配置及过滤功能不变 |
 | 1.0.7 | 新增完整和正则关键词匹配、正则超时保护；保留包含匹配兼容性，过滤状态和归档同步显示三种规则 |
 | 1.0.6 | **修复黑名单混填漏拦**（`all`+具体用户改并集语义）；归档内容哈希去重、同名文件序号后缀不覆盖；跨天时段以开始时间归属当日（文档明确）；`/过滤状态` 限管理员（新增 `plugin.admins`）；Hook 显式 `timeout_ms` 并缓存时段解析；CHANGELOG 1.0.2 日期笔误修正；manifest `plugin_type` 改 `extension` |
 | 1.0.5 | 1.3.0 兼容性声明修正：配置分组补 `__ui_i18n__` 英文翻译、配置项 `i18n` 补规范 `en` 键、manifest `supported_locales` 补 `en`、`sdk.min_version` 修正为 `2.8.0`；过滤逻辑与配置项完全不变 |
